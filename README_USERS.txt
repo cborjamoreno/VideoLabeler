@@ -105,6 +105,7 @@ HOW TO USE IT
 
 9. To get a video with the annotations drawn on it, press "Export video".
    It goes into the same folder as the CSVs, named <video>_annotated.mp4.
+   It takes a while and is large (a 74-minute video gave 3.4 GB).
 
 
 WHERE THE RESULTS GO
@@ -115,24 +116,26 @@ Nothing is overwritten unless you ask for it (see below).
 
     annotations/
       GX024702_20260729_130450/
-        GX024702_bboxes.csv     <- the apparitions
-        GX024702_actions.csv    <- the actions (type, species, start, end)
-        GX024702_participants.csv  <- each individual of each action, with
-                                      when it joined and left
-        GX024702_keyframes.csv  <- the intermediate boxes of each action
+        GX024702_video.csv        <- frames per second and size of the video
+        GX024702_apparitions.csv  <- the apparitions
+        GX024702_actions.csv      <- the actions (type, species, start, end)
+        GX024702_action_boxes.csv <- every box of each action: start,
+                                     intermediate and end
 
-The CSVs open in Excel or LibreOffice. Columns:
+The CSVs open in Excel or LibreOffice. Times are in frames: divide by the
+fps in the _video.csv file to get seconds. Columns:
 
-  video_name   name of the video file
-  frame        frame number (apparitions)
-  time_sec     second of the video
+  frame        frame number (0 = the first frame)
   class_name   the species (apparitions)
-  action       the action type;  classes  the species, separated by ;
-  start_frame, end_frame (and _time_sec)  where the action starts / ends
-  duration_sec how long the action lasted
+  action       the action type
+  classes      the species of each individual, separated by ;
+  start_frame, end_frame   where the action starts / ends (end empty if the
+               end was never marked)
+  join_frames, leave_frames   only when an animal joined or left an
+               interaction halfway: its frame, in the order of classes
+  action_id    links each action to its boxes
   x, y, width, height   a box: x,y = its top-left corner, in pixels from
-               the left / top edge. Actions have a start_ box and an end_
-               box. End columns are empty if the end was never marked.
+               the left / top edge.
 
 
 IF YOU MAKE A MISTAKE

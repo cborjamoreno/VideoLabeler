@@ -10,28 +10,26 @@ Two kinds of annotation, both drawn as boxes on a paused frame:
   another on its last frame, since the animals may have moved in between, plus
   as many intermediate boxes as needed where the motion is not a straight line.
 
-Everything is exported to CSV:
+Everything is exported to CSV, all positions in frames (0-based):
 
-    <video>_bboxes.csv   video_name,frame,time_sec,class_name,x,y,width,height
-    <video>_actions.csv  action_id,video_name,action,classes,individuals,
-                         start_frame,start_time_sec,end_frame,end_time_sec,
-                         duration_sec,start_x,start_y,start_width,start_height,
-                         end_x,end_y,end_width,end_height
-    <video>_participants.csv
-                         action_id,video_name,action,individual,class_name,
-                         join_frame,join_time_sec,leave_frame,leave_time_sec
-    <video>_keyframes.csv
-                         action_id,video_name,action,frame,time_sec,
-                         x,y,width,height
+    <video>_video.csv         video_name,fps,frames,width,height
+    <video>_apparitions.csv   frame,class_name,x,y,width,height
+    <video>_actions.csv       action_id,action,classes,start_frame,end_frame,
+                              join_frames,leave_frames
+    <video>_action_boxes.csv  action_id,frame,x,y,width,height
 
 `classes` joins the species of every individual with ';' (repeats included);
-participants.csv has one row per individual with when it joined and left;
-keyframes.csv one row per intermediate box of an action.
-An action whose end was never marked leaves every end_* column, duration_sec
-and the leave columns of individuals still in it empty.
+`join_frames` / `leave_frames` give, in the same order, the frame each one
+joined / left an interaction, empty when it was there from the start / to the
+end (both columns are empty for almost every action). action_boxes.csv holds
+every box drawn for an action in time order — its start box, its intermediate
+boxes and its end box — and the action moves linearly between them. An action
+whose end was never marked leaves end_frame empty.
 
-Older <video>_points.csv files (a species and a frame) are still read: each
-point becomes an action with no type yet and a small box around the point.
+Files from earlier versions (<video>_bboxes.csv, an actions file with boxes and
+times, <video>_participants.csv, <video>_keyframes.csv, and the older
+<video>_points.csv) are still read. Each old point becomes an action with no
+type yet and a small box around the point.
 
 x is the column (pixels from the left edge) and y is the row (pixels from the
 top edge), both in ORIGINAL video resolution — zooming never changes them.
@@ -54,11 +52,11 @@ from PyQt6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QFileDialog, QVBoxLayout,
     QHBoxLayout, QMessageBox, QSlider, QComboBox, QListWidget, QListWidgetItem, QLineEdit,
     QSizePolicy, QScrollArea, QFrame, QGridLayout, QMenu, QDialog, QStyle,
-    QStyleOptionSlider, QProgressDialog
+    QStyleOptionSlider, QProgressDialog, QSplitter
 )
 from PyQt6.QtGui import (QPixmap, QImage, QGuiApplication, QShortcut, QKeySequence,
                          QRegularExpressionValidator, QCursor)
-from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QUrl, QRegularExpression
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QUrl, QRegularExpression, QSettings
 
 from app_modules import LabelDialog, ActionDialog, color_icon
 
@@ -451,7 +449,6 @@ class VideoAnnotator(QWidget):
         # Annotation list panel
         self.annotation_list = QListWidget(self)
         self.annotation_list.setMinimumWidth(280)
-        self.annotation_list.setMaximumWidth(460)
         self.annotation_list.itemDoubleClicked.connect(self.on_annotation_activated)
         self.annotation_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.annotation_list.customContextMenuRequested.connect(self.on_list_context_menu)
@@ -472,7 +469,6 @@ class VideoAnnotator(QWidget):
         self.boxes_label.setWordWrap(True)
         self.boxes_list = QListWidget(self)
         self.boxes_list.setMinimumWidth(280)
-        self.boxes_list.setMaximumWidth(460)
         # Mouse only, like the "In progress" panel
         self.boxes_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.boxes_list.itemClicked.connect(self.on_box_clicked)
@@ -502,7 +498,6 @@ class VideoAnnotator(QWidget):
         self.open_label = QLabel("In progress")
         self.open_list = QListWidget(self)
         self.open_list.setMinimumWidth(280)
-        self.open_list.setMaximumWidth(460)
         # Mouse only: the arrow keys stay with the video / the list above
         self.open_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.open_list.currentItemChanged.connect(self.on_open_action_selected)
@@ -554,7 +549,12 @@ class VideoAnnotator(QWidget):
         frame_grid.setSpacing(0)
         frame_grid.addWidget(self.scroll_area, 0, 0)
 
-        side_layout = QVBoxLayout()
+        # The side panel sits in a widget of its own so that a splitter can
+        # share the width between it and the video: drag the handle left to
+        # read long list rows whole (the video shrinks to fit).
+        side_panel = QWidget()
+        side_layout = QVBoxLayout(side_panel)
+        side_layout.setContentsMargins(0, 0, 0, 0)
         side_layout.addWidget(QLabel("Annotations (Enter / double-click to jump)"))
         side_layout.addWidget(self.list_filter_combo)
         side_layout.addWidget(self.annotation_list, 3)
@@ -565,13 +565,28 @@ class VideoAnnotator(QWidget):
         side_layout.addWidget(self.open_list, 1)
         side_layout.addWidget(self.end_open_button)
 
-        center_layout = QHBoxLayout()
-        center_layout.addWidget(frame_container, 1)
-        center_layout.addLayout(side_layout)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.splitter.addWidget(frame_container)
+        self.splitter.addWidget(side_panel)
+        self.splitter.setCollapsible(0, False)
+        self.splitter.setCollapsible(1, False)
+        self.splitter.setStretchFactor(0, 1)   # window resizes go to the video
+        self.splitter.setStretchFactor(1, 0)
+        self.splitter.setHandleWidth(8)
+        self.splitter.handle(1).setToolTip("Drag to widen the list (the video shrinks to fit)")
+        self.splitter.setStyleSheet(
+            "QSplitter::handle { background: #d0d0d0; margin: 40px 2px; border-radius: 2px; }"
+            "QSplitter::handle:hover { background: #909090; }")
+        frame_container.setMinimumWidth(320)
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
+        # The list width chosen last time
+        self.settings = QSettings("VideoLabeler", "VideoLabeler")
+        side_width = self.settings.value("side_panel_width", 340, type=int)
+        self.splitter.setSizes([max(320, self.width() - side_width), side_width])
 
         main_layout = QVBoxLayout()
         main_layout.addLayout(top_layout)
-        main_layout.addLayout(center_layout, 1)
+        main_layout.addWidget(self.splitter, 1)
         main_layout.addLayout(playback_layout)
         main_layout.addLayout(tools_layout)
         self.setLayout(main_layout)
@@ -1289,6 +1304,12 @@ class VideoAnnotator(QWidget):
         super().resizeEvent(event)
         if self.current_frame is not None:
             self.show_frame()
+
+    def _on_splitter_moved(self, *_):
+        """The video got narrower or wider: fit the frame to it again, once
+        the new sizes are laid out."""
+        if self.current_frame is not None:
+            QTimer.singleShot(0, self.show_frame)
 
     # ------------------------------------------------------------------
     # annotation tools
@@ -2272,15 +2293,25 @@ class VideoAnnotator(QWidget):
     # CSV import / export
     # ------------------------------------------------------------------
     def _csv_paths(self, directory):
-        """points (legacy, read only), bboxes and actions CSV paths."""
+        """Output files of this video in `directory`, by role. `actions` is
+        shared by both formats; the others of the old format are only read."""
         stem = os.path.splitext(self.video_name)[0]
-        return (os.path.join(directory, f"{stem}_points.csv"),
-                os.path.join(directory, f"{stem}_bboxes.csv"),
-                os.path.join(directory, f"{stem}_actions.csv"))
+        names = {
+            "video": "video", "apparitions": "apparitions", "actions": "actions",
+            "action_boxes": "action_boxes",
+            # earlier versions (read only)
+            "bboxes": "bboxes", "participants": "participants",
+            "keyframes": "keyframes", "points": "points",
+        }
+        return {role: os.path.join(directory, f"{stem}_{name}.csv")
+                for role, name in names.items()}
 
-    def _participants_path(self, directory):
-        stem = os.path.splitext(self.video_name)[0]
-        return os.path.join(directory, f"{stem}_participants.csv")
+    OLD_FORMAT_ROLES = ("bboxes", "participants", "keyframes")
+
+    def _has_annotations(self, directory):
+        paths = self._csv_paths(directory)
+        return any(os.path.exists(paths[role]) for role in
+                   ("apparitions", "actions", "bboxes", "points"))
 
     def _annotations_root(self):
         """Parent folder holding one sub-folder per annotation session.
@@ -2330,31 +2361,62 @@ class VideoAnnotator(QWidget):
         """Write <video>_annotated.mp4 into the session folder: every frame
         with the overlay the display shows (boxes, captions, banner).
 
-        OpenCV writes the frames (mp4v, no sound). If ffmpeg is installed, the
-        result is re-encoded to H.264 — which every player opens — and the
-        original audio is copied in."""
+        With ffmpeg installed, the frames are piped straight into it and come
+        out as H.264 with the original audio: nothing but the final video is
+        written to disk. Without ffmpeg, OpenCV writes them (mp4v, no sound).
+        The video is written under a temporary name and only renamed when it
+        is complete, so a cancelled or failed export (e.g. a full disk) never
+        leaves a broken <video>_annotated.mp4 behind."""
         if self.cap is None or self.video_path is None:
             return
         self.pause()
         out_dir = self._ensure_session_dir()
         stem = os.path.splitext(self.video_name)[0]
         out_path = os.path.join(out_dir, f"{stem}_annotated.mp4")
+        part_path = os.path.join(out_dir, f".{stem}_annotated.part.mp4")
         ffmpeg = shutil.which("ffmpeg")
-        raw_path = os.path.join(out_dir, f".{stem}_frames.mp4") if ffmpeg else out_path
 
         reader = cv2.VideoCapture(self.video_path)
         height, width = self.current_frame.shape[:2]
-        writer = cv2.VideoWriter(raw_path, cv2.VideoWriter_fourcc(*"mp4v"),
-                                 self.fps, (width, height))
-        if not reader.isOpened() or not writer.isOpened():
-            reader.release()
-            writer.release()
+        if not reader.isOpened():
             QMessageBox.warning(self, "Export video", "Could not open the video for export.")
             return
 
+        # Rough size check: JFK 1A (1080p, 74 min) came out at 0.76 MB/s with
+        # CRF 20; allow twice that (bigger frames compress better per pixel).
+        seconds = (self.total_frames or 0) / (self.fps or 30)
+        needed = seconds * 1.5e6 * ((width * height) / (1920 * 1080)) ** 0.75
+        free = shutil.disk_usage(out_dir).free
+        if needed > free * 0.9:
+            answer = QMessageBox.question(
+                self, "Export video",
+                f"The exported video may need about {needed / 1e9:.1f} GB, and only "
+                f"{free / 1e9:.1f} GB are free in\n{out_dir}\n\nExport anyway?")
+            if answer != QMessageBox.StandardButton.Yes:
+                reader.release()
+                return
+
+        writer = process = None
+        if ffmpeg:
+            command = [ffmpeg, "-y", "-loglevel", "error",
+                       "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
+                       "-r", f"{self.fps:.10g}", "-i", "-",
+                       "-i", self.video_path, "-map", "0:v:0", "-map", "1:a:0?",
+                       "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
+                       "-c:a", "aac", "-b:a", "192k", "-shortest", part_path]
+            stderr_path = part_path + ".log"
+            stderr_file = open(stderr_path, "w")
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=stderr_file)
+        else:
+            writer = cv2.VideoWriter(part_path, cv2.VideoWriter_fourcc(*"mp4v"),
+                                     self.fps, (width, height))
+            if not writer.isOpened():
+                reader.release()
+                QMessageBox.warning(self, "Export video", "Could not create the output video.")
+                return
+
         total = self.total_frames or 0
-        progress = QProgressDialog("Exporting annotated video…", "Cancel", 0,
-                                   total + (1 if ffmpeg else 0), self)
+        progress = QProgressDialog("Exporting annotated video…", "Cancel", 0, total, self)
         progress.setWindowTitle("Export video")
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(0)
@@ -2365,6 +2427,7 @@ class VideoAnnotator(QWidget):
         self.bbox_first_corner = None
         written = 0
         cancelled = False
+        error = ""
         try:
             while True:
                 ok, frame = reader.read()
@@ -2372,7 +2435,15 @@ class VideoAnnotator(QWidget):
                     break
                 self.frame_idx = written
                 self.current_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                writer.write(cv2.cvtColor(self.build_overlay(), cv2.COLOR_RGB2BGR))
+                image = self.build_overlay()
+                if process is not None:
+                    try:
+                        process.stdin.write(np.ascontiguousarray(image).tobytes())
+                    except (BrokenPipeError, OSError):
+                        error = "ffmpeg stopped while encoding."
+                        break
+                else:
+                    writer.write(cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
                 written += 1
                 if written % 10 == 0:
                     progress.setValue(min(written, total))
@@ -2383,58 +2454,75 @@ class VideoAnnotator(QWidget):
         finally:
             self.frame_idx, self.current_frame, self.bbox_first_corner = saved
             reader.release()
-            writer.release()
-
-        if cancelled:
-            progress.close()
-            os.remove(raw_path)
-            self.hint_label.setText("Export cancelled")
-            return
-
-        note = ""
-        if ffmpeg:
-            progress.setLabelText("Encoding H.264 and adding the audio…")
-            progress.setValue(total)
-            QApplication.processEvents()
-            command = [ffmpeg, "-y", "-loglevel", "error", "-i", raw_path,
-                       "-i", self.video_path, "-map", "0:v:0", "-map", "1:a:0?",
-                       "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
-                       "-c:a", "copy", out_path]
-            result = subprocess.run(command, capture_output=True, text=True)
-            if result.returncode != 0:
-                # e.g. an audio codec mp4 cannot hold: retry re-encoding it
-                command[command.index("copy")] = "aac"
-                result = subprocess.run(command, capture_output=True, text=True)
-            if result.returncode == 0:
-                os.remove(raw_path)
+            if process is not None:
+                if cancelled:
+                    process.kill()
+                else:
+                    progress.setLabelText("Finishing the video…")
+                    QApplication.processEvents()
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+                code = process.wait()
+                stderr_file.close()
+                with open(stderr_path) as f:
+                    log = f.read().strip()
+                os.remove(stderr_path)
+                if not cancelled and code != 0:
+                    error = (error + "\n" + log[-500:]).strip() or f"ffmpeg exited with code {code}."
             else:
-                os.replace(raw_path, out_path)
-                note = "\n\nffmpeg failed, so it has no sound:\n" + result.stderr.strip()[-500:]
-        else:
-            note = "\n\nffmpeg is not installed, so it has no sound."
+                writer.release()
         progress.close()
         self.show_frame()
+
+        if cancelled or error:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+            if cancelled:
+                self.hint_label.setText("Export cancelled")
+            else:
+                free = shutil.disk_usage(out_dir).free
+                QMessageBox.warning(self, "Export video",
+                                    f"The export failed and nothing was saved.\n\n{error}\n\n"
+                                    f"Free space in {out_dir}: {free / 1e9:.1f} GB")
+                self.hint_label.setText("Export failed")
+            return
+
+        os.replace(part_path, out_path)
+        note = "" if ffmpeg else "\n\nffmpeg is not installed, so it has no sound."
         self.hint_label.setText(f"Exported {written} frames to {out_path}")
         QMessageBox.information(self, "Export video", f"Saved to:\n{out_path}{note}")
 
-    ACTION_COLUMNS = ["action_id", "video_name", "action", "classes", "individuals",
-                      "start_frame", "start_time_sec", "end_frame", "end_time_sec", "duration_sec",
-                      "start_x", "start_y", "start_width", "start_height",
-                      "end_x", "end_y", "end_width", "end_height"]
+    VIDEO_COLUMNS = ["video_name", "fps", "frames", "width", "height"]
+    APPARITION_COLUMNS = ["frame", "class_name", "x", "y", "width", "height"]
+    ACTION_COLUMNS = ["action_id", "action", "classes", "start_frame", "end_frame",
+                      "join_frames", "leave_frames"]
+    ACTION_BOX_COLUMNS = ["action_id", "frame", "x", "y", "width", "height"]
 
-    PARTICIPANT_COLUMNS = ["action_id", "video_name", "action", "individual", "class_name",
-                           "join_frame", "join_time_sec", "leave_frame", "leave_time_sec"]
+    @staticmethod
+    def _optional_frames(frames):
+        """'540;;' for frames [540, None, None]; '' when all are None."""
+        if all(f is None for f in frames):
+            return ""
+        return CLASS_SEPARATOR.join("" if f is None else str(f) for f in frames)
 
-    KEYFRAME_COLUMNS = ["action_id", "video_name", "action", "frame", "time_sec",
-                        "x", "y", "width", "height"]
-
-    def _keyframes_path(self, directory):
-        stem = os.path.splitext(self.video_name)[0]
-        return os.path.join(directory, f"{stem}_keyframes.csv")
-
-    def _frame_columns(self, frame):
-        """frame, time_sec — both empty for a frame not marked yet."""
-        return ["", ""] if frame is None else [frame, f"{frame / self.fps:.3f}"]
+    def _set_aside_old_format(self, directory, paths):
+        """Overwriting a folder written by an earlier version: move its files
+        into old_format/ (they are superseded by the new ones, not deleted).
+        Returns a note for the user, or ""."""
+        old = [paths[role] for role in self.OLD_FORMAT_ROLES if os.path.exists(paths[role])]
+        if not old:
+            return ""
+        # Its actions file has the same name as the new one: keep it too
+        if os.path.exists(paths["actions"]):
+            old.append(paths["actions"])
+        target = os.path.join(directory, "old_format")
+        os.makedirs(target, exist_ok=True)
+        for path in old:
+            os.replace(path, os.path.join(target, os.path.basename(path)))
+        return (f"\n\nThe files of the earlier format were moved to "
+                f"{os.path.basename(directory)}/old_format/.")
 
     def save_csvs(self):
         if self.cap is None:
@@ -2455,63 +2543,57 @@ class VideoAnnotator(QWidget):
         except OSError as e:
             QMessageBox.critical(self, "Error", f"Could not create the output folder:\n{e}")
             return
-        points_path, bboxes_path, actions_path = self._csv_paths(directory)
-        participants_path = self._participants_path(directory)
-        keyframes_path = self._keyframes_path(directory)
+        paths = self._csv_paths(directory)
 
-        legacy_note = ""
+        notes = ""
         try:
-            with open(bboxes_path, "w", newline="", encoding="utf-8") as f:
+            notes += self._set_aside_old_format(directory, paths)
+            # Overwriting a folder that held an old points file: its points
+            # are now actions in the file below, so it must not be read again.
+            if os.path.exists(paths["points"]):
+                stem = os.path.splitext(self.video_name)[0]
+                legacy_path = os.path.join(directory, f"{stem}_points_converted.csv")
+                os.replace(paths["points"], legacy_path)
+                notes += (f"\n\nThe old {os.path.basename(paths['points'])} is now in the "
+                          f"actions file; it was renamed {os.path.basename(legacy_path)}.")
+
+            width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            with open(paths["video"], "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
-                writer.writerow(["video_name", "frame", "time_sec", "class_name",
-                                 "x", "y", "width", "height"])
+                writer.writerow(self.VIDEO_COLUMNS)
+                writer.writerow([self.video_name, f"{self.fps:.10g}",
+                                 self.total_frames or "", width, height])
+
+            with open(paths["apparitions"], "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(self.APPARITION_COLUMNS)
                 for ann in sorted(self.bboxes, key=lambda a: a["frame"]):
-                    writer.writerow([self.video_name, ann["frame"], f"{ann['time_sec']:.3f}",
-                                     ann["class_name"], ann["x"], ann["y"],
+                    writer.writerow([ann["frame"], ann["class_name"], ann["x"], ann["y"],
                                      ann["width"], ann["height"]])
 
             # action_id numbers the actions in time order and links each one
-            # to its individuals in the participants file
+            # to its boxes
             ordered = sorted(self.actions, key=lambda a: a["start_frame"])
-            with open(actions_path, "w", newline="", encoding="utf-8") as f:
+            with open(paths["actions"], "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
                 writer.writerow(self.ACTION_COLUMNS)
                 for action_id, ann in enumerate(ordered, 1):
-                    start, end = ann["start_frame"], ann["end_frame"]
-                    duration = "" if end is None else f"{(end - start) / self.fps:.3f}"
-                    end_box = list(ann["end_box"]) if ann["end_box"] else ["", "", "", ""]
-                    writer.writerow([action_id, self.video_name, ann["action"],
-                                     CLASS_SEPARATOR.join(p["species"] for p in ann["participants"]),
-                                     len(ann["participants"]),
-                                     *self._frame_columns(start), *self._frame_columns(end),
-                                     duration, *ann["start_box"], *end_box])
+                    people = ann["participants"]
+                    end = ann["end_frame"]
+                    writer.writerow([
+                        action_id, ann["action"],
+                        CLASS_SEPARATOR.join(p["species"] for p in people),
+                        ann["start_frame"], "" if end is None else end,
+                        self._optional_frames([p["join"] for p in people]),
+                        self._optional_frames([p["leave"] for p in people])])
 
-            with open(participants_path, "w", newline="", encoding="utf-8") as f:
+            with open(paths["action_boxes"], "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
-                writer.writerow(self.PARTICIPANT_COLUMNS)
+                writer.writerow(self.ACTION_BOX_COLUMNS)
                 for action_id, ann in enumerate(ordered, 1):
-                    for number, participant in enumerate(ann["participants"], 1):
-                        join, leave = self._participant_span(ann, participant)
-                        writer.writerow([action_id, self.video_name, ann["action"], number,
-                                         participant["species"],
-                                         *self._frame_columns(join), *self._frame_columns(leave)])
-
-            with open(keyframes_path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                writer.writerow(self.KEYFRAME_COLUMNS)
-                for action_id, ann in enumerate(ordered, 1):
-                    for frame, box in self._action_keyframes(ann):
-                        writer.writerow([action_id, self.video_name, ann["action"],
-                                         *self._frame_columns(frame), *box])
-
-            # Overwriting a folder that held an old points file: its points
-            # are now actions in the file above, so it must not be read again.
-            if os.path.exists(points_path):
-                stem = os.path.splitext(self.video_name)[0]
-                legacy_path = os.path.join(directory, f"{stem}_points_converted.csv")
-                os.replace(points_path, legacy_path)
-                legacy_note = (f"\n\nThe old {os.path.basename(points_path)} is now in the "
-                               f"actions file; it was renamed {os.path.basename(legacy_path)}.")
+                    for frame, box in self._action_track(ann):
+                        writer.writerow([action_id, frame, *box])
         except OSError as e:
             QMessageBox.critical(self, "Error", f"Could not write the CSV files:\n{e}")
             return
@@ -2519,18 +2601,17 @@ class VideoAnnotator(QWidget):
         self.dirty = False
         open_count = sum(1 for a in self.actions if a["end_frame"] is None)
         untyped = sum(1 for a in self.actions if not a["action"])
-        notes = ""
         if open_count:
-            notes += f"\n\n{open_count} action(s) still have no end — saved with empty end columns."
+            notes += f"\n\n{open_count} action(s) still have no end — saved with an empty end_frame."
         if untyped:
             notes += f"\n{untyped} action(s) still have no type — saved with an empty action column."
         QMessageBox.information(
             self, "Saved",
-            f"{len(self.bboxes)} apparitions → {os.path.basename(bboxes_path)}\n"
-            f"{len(self.actions)} actions → {os.path.basename(actions_path)}\n"
-            f"their individuals → {os.path.basename(participants_path)}\n"
-            f"their intermediate boxes → {os.path.basename(keyframes_path)}\n\n"
-            f"Folder: {directory}{notes}{legacy_note}")
+            f"{len(self.bboxes)} apparitions → {os.path.basename(paths['apparitions'])}\n"
+            f"{len(self.actions)} actions → {os.path.basename(paths['actions'])}\n"
+            f"their boxes → {os.path.basename(paths['action_boxes'])}\n"
+            f"fps and size of the video → {os.path.basename(paths['video'])}\n\n"
+            f"Folder: {directory}{notes}")
         self.hint_label.setText(f"Saved to {os.path.basename(directory)}/")
 
     def _ask_overwrite_loaded(self):
@@ -2576,24 +2657,21 @@ class VideoAnnotator(QWidget):
         if not directory:
             return
 
-        paths = self._csv_paths(directory)
-        if not any(os.path.exists(path) for path in paths):
+        if not self._has_annotations(directory):
             # The user probably picked the annotations root instead of one
             # session folder — fall back to this video's most recent session.
             latest = self._latest_session_dir(directory)
             if latest is not None:
                 directory = latest
-                paths = self._csv_paths(directory)
 
-        if not any(os.path.exists(path) for path in paths):
+        if not self._has_annotations(directory):
             stem = os.path.splitext(self.video_name)[0]
             QMessageBox.warning(
                 self, "Not found",
-                f"No {stem}_points.csv, {stem}_bboxes.csv or {stem}_actions.csv in:\n{directory}")
+                f"No {stem}_apparitions.csv or {stem}_actions.csv (nor files of an "
+                f"earlier version: {stem}_bboxes.csv, {stem}_points.csv) in:\n{directory}")
             return
-        points_path, bboxes_path, actions_path = paths
-        participants_path = self._participants_path(directory)
-        keyframes_path = self._keyframes_path(directory)
+        paths = self._csv_paths(directory)
 
         bboxes, actions, skipped, converted = [], [], 0, 0
 
@@ -2603,56 +2681,32 @@ class VideoAnnotator(QWidget):
                 return
             with open(path, newline="", encoding="utf-8") as f:
                 for row in csv.DictReader(f):
+                    # Only files of the earlier format name the video per row
                     if row.get("video_name") and row["video_name"] != self.video_name:
                         skipped += 1
                         continue
                     yield row
 
         try:
-            for row in rows(bboxes_path):
+            # Apparitions: current file, else the earlier bboxes file
+            apparitions = (paths["apparitions"] if os.path.exists(paths["apparitions"])
+                           else paths["bboxes"])
+            for row in rows(apparitions):
+                frame = int(row["frame"])
                 bboxes.append({
-                    "frame": int(row["frame"]),
-                    "time_sec": float(row["time_sec"]),
+                    "frame": frame,
+                    "time_sec": frame / self.fps,
                     "class_name": row["class_name"],
                     "x": int(float(row["x"])),
                     "y": int(float(row["y"])),
                     "width": int(float(row["width"])),
                     "height": int(float(row["height"])),
                 })
-            individuals = {}
-            for row in rows(participants_path):
-                individuals.setdefault(row["action_id"].strip(), []).append(row)
-            keyframes = {}
-            for row in rows(keyframes_path):
-                box = self._read_box(row, "")
-                if box is not None:
-                    keyframes.setdefault(row["action_id"].strip(), {})[int(row["frame"])] = box
-            for row in rows(actions_path):
-                # Files from before end boxes existed have x,y,width,height
-                start_box = (self._read_box(row, "start_")
-                             or self._read_box(row, ""))
-                ann = {
-                    "action": row["action"].strip(),
-                    "start_frame": int(row["start_frame"]),
-                    "start_box": start_box,
-                    "end_frame": self._read_int(row, "end_frame"),
-                    "end_box": self._read_box(row, "end_"),
-                    "keyframes": keyframes.get((row.get("action_id") or "").strip(), {}),
-                }
-                listed = individuals.get((row.get("action_id") or "").strip())
-                if listed:
-                    listed.sort(key=lambda r: int(r["individual"]))
-                    ann["participants"] = [self._read_participant(ann, r) for r in listed]
-                else:
-                    # No participants file (older files): each species in
-                    # `classes` is one individual present the whole time
-                    ann["participants"] = self._new_participants(
-                        [c.strip() for c in row["classes"].split(CLASS_SEPARATOR) if c.strip()])
-                actions.append(ann)
-            for row in rows(points_path):
+            actions = self._read_actions(paths, rows)
+            for row in rows(paths["points"]):
                 actions.append(self._point_to_action(row))
                 converted += 1
-        except (OSError, KeyError, ValueError, TypeError) as e:
+        except (OSError, KeyError, ValueError, TypeError, IndexError) as e:
             QMessageBox.critical(self, "Error", f"Could not read the CSV files:\n{e}")
             return
 
@@ -2685,6 +2739,93 @@ class VideoAnnotator(QWidget):
             message += f"\n{skipped} row(s) skipped (they belong to another video)."
         QMessageBox.information(self, "Loaded", message)
         self.hint_label.setText(message.splitlines()[0])
+
+    def _read_actions(self, paths, rows):
+        """Actions from the current format (an actions file without boxes plus
+        action_boxes.csv) or the earlier one (boxes and times in the actions
+        file, participants.csv, keyframes.csv)."""
+        if not os.path.exists(paths["actions"]):
+            return []
+        with open(paths["actions"], newline="", encoding="utf-8") as f:
+            columns = csv.DictReader(f).fieldnames or []
+        if "start_x" in columns or "x" in columns:
+            return self._read_old_actions(paths, rows)
+
+        boxes = {}
+        for row in rows(paths["action_boxes"]):
+            boxes.setdefault(row["action_id"].strip(), []).append(
+                (int(row["frame"]), self._read_box(row, "")))
+        actions = []
+        for row in rows(paths["actions"]):
+            species = [c.strip() for c in row["classes"].split(CLASS_SEPARATOR) if c.strip()]
+            start, end = int(row["start_frame"]), self._read_int(row, "end_frame")
+            track = boxes.get(row["action_id"].strip(), [])
+            # The start box is the first box on the start frame, the end box the
+            # last on the end frame (they share a frame in a one-frame action)
+            first = next((i for i, (f, _b) in enumerate(track) if f == start), 0)
+            last = None
+            if end is not None:
+                last = next((i for i in range(len(track) - 1, first, -1)
+                             if track[i][0] == end), None)
+            ann = {
+                "action": row["action"].strip(),
+                "participants": self._new_participants(species),
+                "start_frame": start,
+                "start_box": track[first][1],
+                "end_frame": end,
+                "end_box": track[last][1] if last is not None else None,
+                "keyframes": {f: b for i, (f, b) in enumerate(track)
+                              if i not in (first, last)},
+            }
+            joins = self._split_frames(row.get("join_frames"), len(species))
+            leaves = self._split_frames(row.get("leave_frames"), len(species))
+            for p, join, leave in zip(ann["participants"], joins, leaves):
+                p["join"] = None if join in (None, start) else join
+                p["leave"] = None if leave in (None, end) else leave
+            actions.append(ann)
+        return actions
+
+    @staticmethod
+    def _split_frames(text, count):
+        """'540;;' → [540, None, None]; '' → [None] * count."""
+        parts = (text or "").split(CLASS_SEPARATOR) if (text or "").strip() else []
+        frames = [int(float(p)) if p.strip() else None for p in parts]
+        return (frames + [None] * count)[:count]
+
+    def _read_old_actions(self, paths, rows):
+        """Actions written by an earlier version."""
+        individuals = {}
+        for row in rows(paths["participants"]):
+            individuals.setdefault(row["action_id"].strip(), []).append(row)
+        keyframes = {}
+        for row in rows(paths["keyframes"]):
+            box = self._read_box(row, "")
+            if box is not None:
+                keyframes.setdefault(row["action_id"].strip(), {})[int(row["frame"])] = box
+        actions = []
+        for row in rows(paths["actions"]):
+            # Files from before end boxes existed have x,y,width,height
+            start_box = (self._read_box(row, "start_")
+                         or self._read_box(row, ""))
+            ann = {
+                "action": row["action"].strip(),
+                "start_frame": int(row["start_frame"]),
+                "start_box": start_box,
+                "end_frame": self._read_int(row, "end_frame"),
+                "end_box": self._read_box(row, "end_"),
+                "keyframes": keyframes.get((row.get("action_id") or "").strip(), {}),
+            }
+            listed = individuals.get((row.get("action_id") or "").strip())
+            if listed:
+                listed.sort(key=lambda r: int(r["individual"]))
+                ann["participants"] = [self._read_participant(ann, r) for r in listed]
+            else:
+                # No participants file (older files): each species in
+                # `classes` is one individual present the whole time
+                ann["participants"] = self._new_participants(
+                    [c.strip() for c in row["classes"].split(CLASS_SEPARATOR) if c.strip()])
+            actions.append(ann)
+        return actions
 
     def _point_to_action(self, row):
         """An old point (species + frame) as an action with no type yet and a
@@ -2740,7 +2881,7 @@ class VideoAnnotator(QWidget):
             path = os.path.join(root, name)
             if not os.path.isdir(path) or not name.startswith(f"{stem}_"):
                 continue
-            if any(os.path.exists(p) for p in self._csv_paths(path)):
+            if self._has_annotations(path):
                 candidates.append(path)
         if not candidates:
             return None
@@ -2777,6 +2918,7 @@ class VideoAnnotator(QWidget):
             self.player.stop()
         if self.cap is not None:
             self.cap.release()
+        self.settings.setValue("side_panel_width", self.splitter.sizes()[1])
         event.accept()
 
 

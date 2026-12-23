@@ -3,7 +3,7 @@
 A small, portable GUI to watch a video, pause it, and annotate on the paused
 frame the **apparitions** of animals (a box on one frame) and their **actions**
 (a time interval with a box where it starts and another where it ends).
-Everything is exported to two plain CSV files.
+Everything is exported to a few plain CSV files.
 
 No segmentation, no models, no GPU — it only needs PyQt6, OpenCV and NumPy.
 
@@ -91,6 +91,9 @@ to support). Copy it somewhere writable — it saves its CSVs to an
    shows them (boxes, captions, the in-progress banner). With `ffmpeg`
    installed (`sudo apt install ffmpeg` on Ubuntu) it is H.264 and keeps the
    original sound; without it, OpenCV writes an `mp4v` file with no sound.
+   It is large (a 74-minute 1080p video gave 3.4 GB; the app warns first if
+   the disk may not have room), and a failed or cancelled export leaves
+   no file behind.
 
 ### Actions
 
@@ -210,6 +213,7 @@ then overwrite that folder, the points file is renamed
 | Right-click an annotation | Edit its species / type, redraw start / end, jump, or delete it |
 | `Enter` or double-click a list row | Jump to that annotation (`Shift`+`Enter`: an action's end) |
 | `Ctrl` + mouse wheel | Zoom in/out on the frame (does not affect coordinates) |
+| Bar between video and list | Drag it to make the list wider (the video shrinks to fit) or narrower; the width is remembered |
 
 Keyboard shortcuts work whatever you clicked last — buttons and the progress bar
 never keep the keyboard focus, so the arrow keys always move the video instead
@@ -226,15 +230,15 @@ after the video and the moment it was first saved:
 VideoLabeler/
 └── annotations/
     ├── dive01_20260729_114100/      ← Monday's session
-    │   ├── dive01_bboxes.csv
+    │   ├── dive01_video.csv
+    │   ├── dive01_apparitions.csv
     │   ├── dive01_actions.csv
-    │   ├── dive01_participants.csv
-    │   └── dive01_keyframes.csv
+    │   └── dive01_action_boxes.csv
     └── dive01_20260730_092512/      ← Tuesday's session on the same video
-        ├── dive01_bboxes.csv
+        ├── dive01_video.csv
+        ├── dive01_apparitions.csv
         ├── dive01_actions.csv
-        ├── dive01_participants.csv
-        └── dive01_keyframes.csv
+        └── dive01_action_boxes.csv
 ```
 
 Saving repeatedly during one session updates the files in that session's folder.
@@ -245,69 +249,78 @@ writes back into the folder you loaded from (e.g. to correct someone else's
 annotations next to the video), while **Save to new folder** (the default)
 starts a new session folder and leaves the loaded files untouched. Later saves
 go to the same place without asking again. If the loaded files also held rows of
-other videos, the dialog warns that overwriting drops them.
+other videos, the dialog warns that overwriting drops them. Overwriting files of
+the earlier format (see below) moves them into an `old_format/` subfolder first.
 
 `annotations/` sits next to `app.py` (it falls back to the video's own folder if
 the app folder is read-only). `<video>` below is the video file name without its
 extension.
 
-**`<video>_bboxes.csv`** — apparitions
+Every position is a **frame** (0-based); to get seconds divide by the `fps` in
+`<video>_video.csv`.
+
+**`<video>_video.csv`** — the video the annotations belong to
 
 ```
-video_name,frame,time_sec,class_name,x,y,width,height
-dive01.mp4,410,13.667,Turtle,120,64,255,190
+video_name,fps,frames,width,height
+dive01.mp4,29.97002997,133801,1920,1080
 ```
 
-**`<video>_actions.csv`**
+**`<video>_apparitions.csv`** — one row per apparition
 
 ```
-action_id,video_name,action,classes,individuals,start_frame,start_time_sec,end_frame,end_time_sec,duration_sec,start_x,start_y,start_width,start_height,end_x,end_y,end_width,end_height
-1,dive01.mp4,Interaction,Crab;Crab;Whelk,3,500,16.667,620,20.667,4.000,300,120,180,140,420,160,170,150
+frame,class_name,x,y,width,height
+410,Turtle,120,64,255,190
 ```
 
-**`<video>_participants.csv`** — one row per individual of each action
+**`<video>_actions.csv`** — one row per action
 
 ```
-action_id,video_name,action,individual,class_name,join_frame,join_time_sec,leave_frame,leave_time_sec
-1,dive01.mp4,Interaction,1,Crab,500,16.667,620,20.667
-1,dive01.mp4,Interaction,2,Crab,500,16.667,580,19.333
-1,dive01.mp4,Interaction,3,Whelk,540,18.000,620,20.667
+action_id,action,classes,start_frame,end_frame,join_frames,leave_frames
+1,Interaction,Crab;Crab;Whelk,500,620,;;540,;580;
+2,Presence,Crab,510,900,,
 ```
 
-**`<video>_keyframes.csv`** — one row per intermediate box of each action
+**`<video>_action_boxes.csv`** — every box drawn for each action, in time order
 
 ```
-action_id,video_name,action,frame,time_sec,x,y,width,height
-1,dive01.mp4,Interaction,560,18.667,350,100,175,145
-1,dive01.mp4,Interaction,590,19.667,400,140,170,150
+action_id,frame,x,y,width,height
+1,500,300,120,180,140
+1,560,350,100,175,145
+1,620,420,160,170,150
+2,510,310,130,90,70
 ```
 
 Column meaning:
 
-* `video_name` — file name of the annotated video.
-* `frame` — 0-based frame index; `time_sec` — `frame / fps`, in seconds.
+* `fps`, `frames`, `width`, `height` — frame rate, number of frames (empty if
+  the container does not say) and resolution of the video.
+* `frame` — 0-based frame index.
 * `class_name` — the species of the apparition.
 * `x`, `y`, `width`, `height` — a box: **`x` is the column** and **`y` the row**
   of its **top-left corner** (pixels from the left / top edge), in the video's
   original resolution. Zooming in the GUI never changes them.
-* `action_id` — numbers the actions in time order; links an action to its rows
-  in the participants file.
-* `action` — the action type (empty for an old point not typed yet);
-  `classes` — the species of every individual, joined by `;` (a species appears
-  once per individual); `individuals` — how many took part.
-* `individual`, `join_frame`, `leave_frame` (participants) — the individual's
-  number within the action and the frames it entered and left it; they equal the
-  action's start / end unless it joined late or left early.
-* `start_frame` / `end_frame` and their `_time_sec` — first and last frame of
-  the action; `duration_sec` — the interval in seconds.
-* `start_*` / `end_*` — the box on the first / last frame.
-* `frame`, `x` … (keyframes) — an intermediate box of the action and the frame
-  it was drawn on, strictly between its start and end. Between any two drawn
-  boxes the animal is assumed to move linearly.
+* `action_id` — numbers the actions in time order; links an action to its boxes.
+* `action` — the action type (empty for an old point not typed yet).
+* `classes` — the species of every individual, joined by `;` (a species appears
+  once per individual, so their number is how many took part).
+* `start_frame` / `end_frame` — first and last frame of the action; `end_frame`
+  is empty while the action is open (its end never marked).
+* `join_frames` / `leave_frames` — only for individuals that joined an
+  interaction late or left it early: the frame of each individual, in the order
+  of `classes`, joined by `;`, empty for one that was there from the start / to
+  the end. Both columns are empty for almost every action. In the example,
+  the second crab leaves at frame 580 and the whelk joins at 540.
+* `action_boxes.csv` — the action's start box (on `start_frame`), its
+  intermediate boxes and its end box (on `end_frame`, if one was drawn). Between
+  two consecutive boxes the animal is assumed to move linearly, so its box on
+  any frame is interpolated from the two around it.
 
-An open action (its end never marked) leaves every `end_*` column,
-`duration_sec` and the `leave_*` columns of individuals still in it empty. All
-files are always written, even if some have no rows beyond the header.
+All files are always written, even if some have no rows beyond the header.
+
+**Files of the earlier format** — `<video>_bboxes.csv`, an actions file with
+boxes and times, `<video>_participants.csv` and `<video>_keyframes.csv` — are
+still read by **Load CSVs**, and saved in the format above.
 
 ## Sound
 
