@@ -93,6 +93,12 @@ HOW TO USE IT
    Removing the END box reopens the action: it stays in progress until
    you press E on its new last frame.
 
+   APPROACH, CONSUME... OF AN ANIMAL THAT HAS A PRESENCE: no need to draw
+   its boxes again. On the frame where it starts, right-click the Presence
+   -> "<species> starts an action here" -> choose the type. On its last
+   frame press E: it ends there. Its boxes are always the Presence's (fix
+   the Presence and the action follows). It is saved like any other action.
+
    To fix an action later: select it in the list, press Enter to go to it,
    then S on its real first frame (draw the start box again) or E on its
    real last frame.

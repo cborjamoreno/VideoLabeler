@@ -120,6 +120,9 @@ ACTION_TYPES = [
 ACTION_COLORS = dict(ACTION_TYPES)
 # Types performed by two or more species; the rest take exactly one.
 MULTI_SPECIES_TYPES = {"Interaction"}
+# The action that tracks one individual; actions of that individual alone can
+# follow it: their boxes are copied from it instead of drawn again.
+PRESENCE = "Presence"
 # Actions with no type yet (converted from old points) or an unknown one.
 UNKNOWN_ACTION_COLOR = (190, 190, 190)
 
@@ -327,6 +330,7 @@ class VideoAnnotator(QWidget):
         # the interval by a redrawn start / end are ignored, not deleted, so
         # undoing that redraw brings them back.
         self.actions = []
+        self._next_uid = 0
         self.classes = []              # ordered class names seen so far
         # (action index, "endbox" | "start" | "key"): what the armed Action tool
         # is drawing for an existing action — the end box of one just ended, a
@@ -1124,6 +1128,123 @@ class VideoAnnotator(QWidget):
                 return tuple(int(round(a + (b - a) * t)) for a, b in zip(box0, box1))
         return track[-1][1]
 
+    # ------------------------------------------------------------------
+    # actions that follow a Presence
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _follower_types():
+        """Types that can follow a Presence: those of one individual."""
+        return [name for name, _color in ACTION_TYPES
+                if name != PRESENCE and name not in MULTI_SPECIES_TYPES]
+
+    def _uid(self, ann):
+        """A stable id for an action: indices shift when one is deleted, and
+        undo puts back copies, so links between actions go by this id."""
+        if "uid" not in ann:
+            ann["uid"] = self._next_uid
+            self._next_uid += 1
+        return ann["uid"]
+
+    def _presence_of(self, ann):
+        """(index, Presence) that `ann` follows, or (None, None)."""
+        uid = ann.get("follows")
+        if uid is None:
+            return None, None
+        for i, other in enumerate(self.actions):
+            if other is not ann and other.get("uid") == uid:
+                return i, other
+        return None, None
+
+    def _can_follow(self, ann, presence):
+        return (presence.get("action") == PRESENCE and len(presence["participants"]) == 1
+                and ann["action"] in self._follower_types() and len(ann["participants"]) == 1
+                and ann["participants"][0]["species"] == presence["participants"][0]["species"])
+
+    @classmethod
+    def _copied_track(cls, presence, start, end):
+        """The boxes an action on [start, end] gets from `presence`: its box
+        on the start and end frames, and every box drawn in between."""
+        inside = {f: box for f, box in cls._action_track(presence)
+                  if f > start and (end is None or f < end)}
+        end_box = None if end is None else cls._action_box_at(presence, end)
+        return cls._action_box_at(presence, start), inside, end_box
+
+    def _sync_followers(self):
+        """Copy each follower's boxes from its Presence; one whose Presence is
+        gone or no longer fits keeps the boxes it has and stands alone."""
+        for ann in self.actions:
+            self._uid(ann)
+        for ann in self.actions:
+            if ann.get("follows") is None:
+                continue
+            _index, presence = self._presence_of(ann)
+            if presence is None or not self._can_follow(ann, presence):
+                ann["follows"] = None
+                continue
+            ann["start_box"], ann["keyframes"], end_box = self._copied_track(
+                presence, ann["start_frame"], ann["end_frame"])
+            if ann["end_frame"] is not None:
+                ann["end_box"] = end_box
+
+    def _relink_followers(self):
+        """After loading: an action whose boxes are exactly those its
+        individual's Presence gives on its frames follows that Presence again
+        (the CSVs keep every action's boxes, not the link)."""
+        for ann in self.actions:
+            self._uid(ann)
+        for ann in self.actions:
+            if ann["action"] not in self._follower_types() or len(ann["participants"]) != 1:
+                continue
+            for presence in self.actions:
+                if presence is ann or not self._can_follow(ann, presence):
+                    continue
+                if not self._interval_active(presence["start_frame"], presence["end_frame"],
+                                             ann["start_frame"]):
+                    continue
+                start_box, inside, end_box = self._copied_track(
+                    presence, ann["start_frame"], ann["end_frame"])
+                if (start_box == ann["start_box"] and inside == dict(self._action_keyframes(ann))
+                        and (ann["end_frame"] is None or end_box == ann["end_box"])):
+                    ann["follows"] = presence["uid"]
+                    break
+
+    def _follow_problem(self, ann, frame):
+        """Hint text if a follower cannot start / end on `frame`, else None."""
+        _index, presence = self._presence_of(ann)
+        if presence is None:
+            return None
+        if not self._interval_active(presence["start_frame"], presence["end_frame"], frame):
+            return (f"Its Presence lasts {self._span_text(presence['start_frame'], presence['end_frame'])}"
+                    f" — the action must be inside it")
+        return None
+
+    def start_follower(self, presence_index, action_type):
+        """New action of the individual of a Presence, starting on the current
+        frame, whose boxes are the Presence's: nothing to draw."""
+        presence = self.actions[presence_index]
+        if not self._interval_active(presence["start_frame"], presence["end_frame"],
+                                     self.frame_idx):
+            self.hint_label.setText("Go to a frame inside the Presence first")
+            return
+        species = presence["participants"][0]["species"]
+        self.add_action(self._action_box_at(presence, self.frame_idx), action_type, [species])
+        ann = self.actions[-1]
+        ann["follows"] = self._uid(presence)
+        self.refresh_annotation_list(select=("action", len(self.actions) - 1))
+        self.show_frame()
+        self.hint_label.setText(
+            f"{self._action_label(ann)} follows its Presence — on its last frame press E")
+
+    def unfollow(self, index):
+        """The action keeps the boxes it has now and gets its own from here on."""
+        ann = self.actions[index]
+        self.history.append(("snapshot", "action", index, copy.deepcopy(ann)))
+        ann["follows"] = None
+        self.dirty = True
+        self.refresh_annotation_list(select=("action", index))
+        self.show_frame()
+        self.hint_label.setText(f"{self._action_label(ann)} now has its own boxes")
+
     @staticmethod
     def _span_text(start, end):
         return f"f{start}-" + ("open" if end is None else f"f{end}")
@@ -1176,6 +1297,10 @@ class VideoAnnotator(QWidget):
             color = self.action_color(ann["action"])
             label = self._action_label(ann, self.frame_idx)
             x, y, w, h = self._action_box_at(ann, self.frame_idx)
+            inset = thickness * 3
+            if ann.get("follows") is not None and w > 4 * inset and h > 4 * inset:
+                # Same box as its Presence: drawn just inside it, so both show
+                x, y, w, h = x + inset, y + inset, w - 2 * inset, h - 2 * inset
             if self.frame_idx == ann["start_frame"]:
                 cv2.rectangle(overlay, (x, y), (x + w, y + h), color, thickness * 2)
                 self._draw_caption(overlay, f"START {label}", (x, y - thickness), color)
@@ -1385,10 +1510,18 @@ class VideoAnnotator(QWidget):
     def _arm_endpoint(self, index, which):
         """Arm the Action tool to draw the start, end or an intermediate box
         of an action."""
+        ann = self.actions[index]
+        if which in ("start", "endbox") and ann.get("follows") is not None:
+            problem = self._follow_problem(ann, self.frame_idx)
+            if problem:
+                self.hint_label.setText(problem)
+                return
+            _p, presence = self._presence_of(ann)
+            self.set_endpoint(index, which, self._action_box_at(presence, self.frame_idx))
+            return
         self.set_tool("action")
         self.target = (index, which)
         self._refresh_tool_buttons()
-        ann = self.actions[index]
         if which == "endbox":
             self.hint_label.setText(
                 f"{self._action_label(ann)} ended at frame {ann['end_frame']} — click two "
@@ -1582,6 +1715,10 @@ class VideoAnnotator(QWidget):
         the current frame — on its first / last frame, that redraws the
         start / end box instead."""
         ann = self.actions[index]
+        presence_index, _presence = self._presence_of(ann)
+        if presence_index is not None:
+            # Its boxes are the Presence's: the box goes there
+            index, ann = presence_index, self.actions[presence_index]
         problem = self._keyframe_allowed(ann, self.frame_idx)
         if problem:
             self.hint_label.setText(problem)
@@ -1634,6 +1771,9 @@ class VideoAnnotator(QWidget):
 
     def remove_keyframe(self, index, frame):
         ann = self.actions[index]
+        if ann.get("follows") is not None:
+            self.hint_label.setText("Its boxes come from its Presence — remove the box there")
+            return
         if frame not in ann["keyframes"]:
             return
         self.history.append(("snapshot", "action", index, copy.deepcopy(ann)))
@@ -1687,6 +1827,10 @@ class VideoAnnotator(QWidget):
             self.hint_label.setText(
                 f"{self._action_label(ann)} starts at frame {ann['start_frame']} — "
                 f"go to a later frame to end it")
+            return
+        problem = self._follow_problem(ann, self.frame_idx)
+        if problem:
+            self.hint_label.setText(problem)
             return
         self.pause()
         self.history.append(("endpoint", "action", index, "end",
@@ -1860,6 +2004,8 @@ class VideoAnnotator(QWidget):
         keys = self._action_keyframes(ann)
         if keys:
             tip += "\nIntermediate boxes on frames " + ", ".join(str(f) for f, _box in keys)
+        if ann.get("follows") is not None:
+            tip += "\nIts boxes follow its Presence"
         if not ann["action"]:
             tip += "\nNo action type yet: right-click → Edit action"
         if ann["end_frame"] is None:
@@ -1873,6 +2019,7 @@ class VideoAnnotator(QWidget):
 
     def refresh_annotation_list(self, *_args, select=None):
         """Rebuild the list, keeping the selection (or selecting `select`)."""
+        self._sync_followers()
         if select is None:
             select = self._selected_annotation()
         kinds, action_type = self.list_filter_combo.currentData() or LIST_FILTERS[0][1]
@@ -1957,10 +2104,16 @@ class VideoAnnotator(QWidget):
             return
         ann = self.actions[index]
         keys = self._action_keyframes(ann)
-        self.boxes_label.setText(
-            f"<b>Boxes of {self._action_label(ann)}</b> ({len(keys)} intermediate)<br>"
-            f"Press <b>K</b> on a frame inside the action to add a box there "
-            f"(or redraw the one already on it).")
+        if ann.get("follows") is not None:
+            self.boxes_label.setText(
+                f"<b>Boxes of {self._action_label(ann)}</b> ({len(keys)} intermediate)<br>"
+                f"They are its <b>Presence</b>'s boxes: <b>K</b> adds or redraws a box "
+                f"of the Presence, and this action follows it.")
+        else:
+            self.boxes_label.setText(
+                f"<b>Boxes of {self._action_label(ann)}</b> ({len(keys)} intermediate)<br>"
+                f"Press <b>K</b> on a frame inside the action to add a box there "
+                f"(or redraw the one already on it).")
         rows = [("START", ann["start_frame"], ann["start_box"])]
         rows += [("BOX", frame, box) for frame, box in keys]
         if ann["end_frame"] is not None:
@@ -2178,8 +2331,12 @@ class VideoAnnotator(QWidget):
             for name in details[1]:
                 self._register_class(name)
             self.dirty = True
+            followed = ann.get("follows") is not None
             self.refresh_annotation_list()
             self.show_frame()
+            if followed and ann.get("follows") is None:
+                self.hint_label.setText(
+                    f"{self._action_label(ann)} no longer follows the Presence: it keeps its boxes")
             return
         dialog = LabelDialog(self.classes, self, preselect=store[index]["class_name"])
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -2215,8 +2372,21 @@ class VideoAnnotator(QWidget):
         menu = QMenu(self)
         change_action = menu.addAction("Edit action…" if kind == "action" else "Change class")
         start_here = end_here = start_jump = end_jump = join_here = None
-        key_here = key_remove = None
+        key_here = key_remove = unfollow = None
         leave_actions = {}
+        follow_actions = {}
+        if kind == "action" and self.actions[index]["action"] == PRESENCE \
+                and len(self.actions[index]["participants"]) == 1:
+            ann = self.actions[index]
+            follow_menu = menu.addMenu(
+                f"{ann['participants'][0]['species']} starts an action here ({self.frame_idx})")
+            for name in self._follower_types():
+                follow_actions[follow_menu.addAction(
+                    color_icon(self.action_color(name)), name)] = name
+            follow_menu.setEnabled(self._interval_active(
+                ann["start_frame"], ann["end_frame"], self.frame_idx))
+            follow_menu.setToolTip("Its boxes will be this Presence's: nothing to draw")
+            menu.addSeparator()
         if kind == "action" and self.actions[index]["action"] in MULTI_SPECIES_TYPES:
             ann = self.actions[index]
             join_here = menu.addAction(f"Individual joins on this frame ({self.frame_idx})…")
@@ -2227,7 +2397,18 @@ class VideoAnnotator(QWidget):
                         f"#{i + 1}  {participant['species']}")] = i
             leave_menu.setEnabled(bool(leave_actions))
             menu.addSeparator()
-        if kind == "action":
+        if kind == "action" and self.actions[index].get("follows") is not None:
+            start_here = menu.addAction(f"Start it on this frame ({self.frame_idx})  S")
+            end_here = menu.addAction(f"End it on this frame ({self.frame_idx})  E")
+            menu.addSeparator()
+            key_here = menu.addAction(
+                f"Add / redraw a box of its Presence on this frame ({self.frame_idx})  K")
+            unfollow = menu.addAction("Stop following the Presence (own boxes from now on)")
+            menu.addSeparator()
+            start_jump = menu.addAction("Jump to start")
+            end_jump = menu.addAction("Jump to end")
+            end_jump.setEnabled(self.actions[index]["end_frame"] is not None)
+        elif kind == "action":
             start_here = menu.addAction(f"Redraw start box on this frame ({self.frame_idx})  S")
             end_here = menu.addAction(f"End it on this frame ({self.frame_idx})  E")
             ann = self.actions[index]
@@ -2257,6 +2438,10 @@ class VideoAnnotator(QWidget):
             self.change_annotation_class(kind, index)
         elif action == join_here:
             self.participant_joins(index)
+        elif action in follow_actions:
+            self.start_follower(index, follow_actions[action])
+        elif action == unfollow:
+            self.unfollow(index)
         elif action in leave_actions:
             self.participant_leaves(index, leave_actions[action])
         elif action == start_here:
@@ -2281,13 +2466,22 @@ class VideoAnnotator(QWidget):
             if (ann["x"] <= x <= ann["x"] + ann["width"]
                     and ann["y"] <= y <= ann["y"] + ann["height"]):
                 return ("bbox", i)
+        hits = []
         for i, ann in enumerate(self.actions):
             if not self._shown_on_frame(i, ann):
                 continue
             bx, by, bw, bh = self._action_box_at(ann, self.frame_idx)
             if bx <= x <= bx + bw and by <= y <= by + bh:
-                return ("action", i)
-        return None
+                hits.append(("action", i))
+        if not hits:
+            return None
+        # Overlapping boxes (an action following its Presence): the one
+        # selected in the list, else the Presence
+        selected = self._selected_annotation()
+        if selected in hits:
+            return selected
+        presences = [h for h in hits if self.actions[h[1]]["action"] == PRESENCE]
+        return (presences or hits)[0]
 
     # ------------------------------------------------------------------
     # CSV import / export
@@ -2527,6 +2721,7 @@ class VideoAnnotator(QWidget):
     def save_csvs(self):
         if self.cap is None:
             return
+        self._sync_followers()
         if not self.bboxes and not self.actions:
             QMessageBox.information(self, "Nothing to save", "No annotations yet.")
             return
@@ -2726,6 +2921,7 @@ class VideoAnnotator(QWidget):
         self.session_dir = None
         self.loaded_dir = directory
         self.loaded_skipped = skipped
+        self._relink_followers()
         self.dirty = False
         self.refresh_annotation_list()
         self.show_frame()

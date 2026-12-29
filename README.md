@@ -144,6 +144,22 @@ start / end box instead. `Ctrl+Z` undoes any of these. Intermediate boxes are
 drawn solid, captioned `BOX`; the list row counts them (`+3 boxes`) and its
 tooltip gives their frames.
 
+**Actions that follow a Presence.** Approach, Consume and the other actions of
+one individual happen while that individual is tracked by its Presence, so
+they can reuse its boxes instead of drawing them again. On the frame where the
+action starts, right-click the Presence (on the video or in the list) →
+**<species> starts an action here** → pick the type. Nothing to draw: the action
+takes the Presence's box on that frame. On its last frame press `E` (or
+**End …**) and it ends there with the Presence's box, again without drawing.
+Its boxes are always the Presence's: its box on the start and end frames and
+every box the Presence has in between. Fixing the Presence (`K` on the
+action adds or redraws a box of the Presence) fixes the action too. It is drawn
+just inside the Presence's box so both show. `S` / `E` move its start / end
+within the Presence; right-click → **Stop following the Presence** gives it
+boxes of its own from then on. The CSVs do not change: the action is saved with
+its own boxes like any other, and on loading, an action whose boxes are exactly
+its Presence's follows it again.
+
 **Several actions at once.** **Action** always starts a new action, whatever is
 already in progress — say, a crab foraging while two others fight. The **In
 progress** panel lists them all, newest first, with their colour, species and
@@ -211,6 +227,7 @@ then overwrite that folder, the points file is renamed
 | `Ctrl+Z` | Undo the last annotation or redrawn start / end |
 | `Del` | Delete the box clicked in the boxes panel, else the annotation selected in the list |
 | Right-click an annotation | Edit its species / type, redraw start / end, jump, or delete it |
+| Right-click a Presence → *starts an action here* | Start an Approach, Consume… of that individual that reuses the Presence's boxes |
 | `Enter` or double-click a list row | Jump to that annotation (`Shift`+`Enter`: an action's end) |
 | `Ctrl` + mouse wheel | Zoom in/out on the frame (does not affect coordinates) |
 | Bar between video and list | Drag it to make the list wider (the video shrinks to fit) or narrower; the width is remembered |
